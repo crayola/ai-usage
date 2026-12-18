@@ -25,11 +25,23 @@ struct Note: Decodable, Hashable {
     let text: String
 }
 
+/// Points of a weekly quota used over the last `minutes`; nil where the history does not reach back that far.
+struct Burn: Decodable, Hashable {
+    let minutes: Int
+    let points: Double?
+
+    var span: String { minutes < 60 ? "\(minutes)m" : "\(minutes / 60)h" }
+}
+
 struct QuotaWindow: Decodable {
     let used: Double
     let resetsAt: Double?
     let lengthSeconds: Double
     let idle: Bool
+    let burn: [Burn]?
+
+    /// Points used over the longest burn span (6 h): the lighter tip of the bar.
+    var recentPoints: Double { burn?.last?.points ?? 0 }
 
     var resetDate: Date? { resetsAt.map(Date.init(timeIntervalSince1970:)) }
     var isWeekly: Bool { lengthSeconds > 86_400 }

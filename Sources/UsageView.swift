@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 let cardWidth: CGFloat = 404
@@ -12,6 +13,12 @@ private let panel = Color(red: 0.035, green: 0.082, blue: 0.079)
 
 /// Colour says how much quota is left, never pace: a busy weekday must not look like an alarm.
 func levelColor(_ used: Double) -> Color { used >= 90 ? coral : used >= 75 ? warm : sky }
+
+/// Recent use: the same hue, lighter, so it never reads as a pace warning.
+func recentColor(_ used: Double) -> Color {
+    let base = NSColor(levelColor(used))
+    return Color(nsColor: base.blended(withFraction: 0.5, of: .white) ?? base)
+}
 
 private func countdown(_ seconds: TimeInterval) -> String {
     let total = max(Int(seconds), 0)
@@ -185,15 +192,21 @@ struct UsageView: View {
     }
 
     private var footer: some View {
-        HStack(spacing: 6) {
-            RoundedRectangle(cornerRadius: 1).fill(.white).frame(width: 2.5, height: 11)
-            Text("marks now · fill past it = ahead of an even pace")
-            Spacer()
-            if store.snapshot != nil, let message = store.errorMessage {
-                Image(systemName: "exclamationmark.circle").foregroundStyle(warm).help(message)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                RoundedRectangle(cornerRadius: 1).fill(.white).frame(width: 2.5, height: 11)
+                Text("marks now · fill past it = ahead of an even pace")
+                Spacer()
+                if store.snapshot != nil, let message = store.errorMessage {
+                    Image(systemName: "exclamationmark.circle").foregroundStyle(warm).help(message)
+                }
+                if let generated = store.snapshot?.generatedAt {
+                    Text("Updated \(clock(Date(timeIntervalSince1970: generated), weekly: false))")
+                }
             }
-            if let generated = store.snapshot?.generatedAt {
-                Text("Updated \(clock(Date(timeIntervalSince1970: generated), weekly: false))")
+            HStack(spacing: 6) {
+                Capsule().fill(recentColor(0)).frame(width: 11, height: 5)
+                Text("used in the last 6h · weekly points used in the last 30m, 1h, 6h")
             }
         }
         .font(.system(size: 10)).foregroundStyle(muted)
@@ -237,8 +250,25 @@ private struct Gauge: View {
                     Text("—").foregroundStyle(muted)
                 }
             }
+            if let window, !window.idle, let burn = window.burn {
+                burnLine(burn)
+            }
         }
         .frame(maxWidth: .infinity)
+    }
+
+    /// "30m +2 · 1h +5 · 6h +14": muted, never coloured by pace.
+    private func burnLine(_ burn: [Burn]) -> some View {
+        burn.enumerated().reduce(Text("")) { line, item in
+            let (index, entry) = item
+            let value = entry.points.map { $0 < 1 ? "<1" : "+\(Int($0.rounded()))" } ?? "—"
+            let strong = (entry.points ?? 0) >= 1
+            return line + Text(index > 0 ? "  ·  " : "").foregroundColor(muted.opacity(0.5))
+                + Text("\(entry.span) ").foregroundColor(muted)
+                + Text(value).foregroundColor(strong ? .white.opacity(0.85) : muted)
+        }
+        .font(.system(size: 10).monospacedDigit())
+        .help("Points of this weekly quota used in the last 30 minutes, hour and 6 hours")
     }
 
     private var bar: some View {
@@ -250,8 +280,15 @@ private struct Gauge: View {
                     let elapsed = window.elapsedFraction(at: now)
                     Capsule().fill(.white.opacity(0.09)).frame(width: max(width * elapsed, 8), height: 8)
                     if window.used > 0 {
-                        Capsule().fill(levelColor(window.used))
-                            .frame(width: max(width * min(window.used, 100) / 100, 8), height: 8)
+                        // The last 6 h of use is a lighter tip on the fill; older use keeps the quota colour.
+                        let used = min(window.used, 100)
+                        let priorWidth = width * (used - min(window.recentPoints, used)) / 100
+                        let hasTip = width * min(window.recentPoints, used) / 100 >= 2
+                        Capsule().fill(hasTip ? recentColor(window.used) : levelColor(window.used))
+                            .frame(width: max(width * used / 100, 8), height: 8)
+                        if hasTip && priorWidth >= 8 {
+                            Capsule().fill(levelColor(window.used)).frame(width: priorWidth, height: 8)
+                        }
                     }
                     RoundedRectangle(cornerRadius: 1)
                         .fill(.white)

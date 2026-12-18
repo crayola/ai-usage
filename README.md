@@ -6,6 +6,14 @@ Each bar spans a whole quota window: the fill is usage and the white tick is now
 usage is ahead of an even pace; a tick near the right end means the reset is close. Colour shows only quota
 left (amber from 75 %, red from 90 %), never pace.
 
+Burn: under each weekly bar, the points of that quota used in the last 30 minutes, hour and 6 hours; the
+last 6 hours are also the lighter tip of the fill. Every run adds its readings to
+`~/.cache/ai-usage/history.jsonl` (kept 24 hours), and Codex's own session logs fill in its history, so Claude
+and agy show `—` until there is history that far back, or after the Mac slept through the start of the span.
+`<1` means less than the source's resolution: Codex and agy report whole points, Claude tenths. Across a weekly
+reset the figure adds the new window's use to the old one's, missing whatever went between the last reading
+and the reset.
+
 ## Terminal
 
 `bin/ai-usage` (symlinked from `~/.local/bin/ai-usage`). `--json` prints the snapshot the app reads.
