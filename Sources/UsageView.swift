@@ -15,9 +15,9 @@ private let panel = Color(red: 0.035, green: 0.082, blue: 0.079)
 func levelColor(_ used: Double) -> Color { used >= 90 ? coral : used >= 75 ? warm : sky }
 
 /// Recent use: the same hue, lighter, so it never reads as a pace warning.
-func recentColor(_ used: Double) -> Color {
-    let base = NSColor(levelColor(used))
-    return Color(nsColor: base.blended(withFraction: 0.5, of: .white) ?? base)
+func tinted(_ color: Color, _ tint: Double) -> Color {
+    let base = NSColor(color)
+    return tint > 0 ? Color(nsColor: base.blended(withFraction: tint, of: .white) ?? base) : color
 }
 
 private func countdown(_ seconds: TimeInterval) -> String {
@@ -205,8 +205,13 @@ struct UsageView: View {
                 }
             }
             HStack(spacing: 6) {
-                Capsule().fill(recentColor(0)).frame(width: 11, height: 5)
-                Text("used in the last 6h · weekly points used in the last 30m, 1h, 6h")
+                HStack(spacing: 0) {
+                    ForEach([0, 0.2, 0.4, newestTint], id: \.self) { tint in
+                        Rectangle().fill(tinted(sky, tint)).frame(width: 4, height: 5)
+                    }
+                }
+                .clipShape(Capsule())
+                Text("weekly: brighter = used more recently · hover for the breakdown")
             }
         }
         .font(.system(size: 10)).foregroundStyle(muted)
@@ -219,6 +224,9 @@ private struct Gauge: View {
     let title: String
     let window: QuotaWindow?
     let now: Date
+    // A popover of our own: .help tooltips never show in this accessory app's popover.
+    @State private var hovering = false
+    @State private var showsBreakdown = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -250,26 +258,10 @@ private struct Gauge: View {
                     Text("—").foregroundStyle(muted)
                 }
             }
-            if let window, !window.idle, let burn = window.burn {
-                burnLine(burn)
-            }
         }
         .frame(maxWidth: .infinity)
     }
 
-    /// "30m +2 · 1h +5 · 6h +14": muted, never coloured by pace.
-    private func burnLine(_ burn: [Burn]) -> some View {
-        burn.enumerated().reduce(Text("")) { line, item in
-            let (index, entry) = item
-            let value = entry.points.map { $0 < 1 ? "<1" : "+\(Int($0.rounded()))" } ?? "—"
-            let strong = (entry.points ?? 0) >= 1
-            return line + Text(index > 0 ? "  ·  " : "").foregroundColor(muted.opacity(0.5))
-                + Text("\(entry.span) ").foregroundColor(muted)
-                + Text(value).foregroundColor(strong ? .white.opacity(0.85) : muted)
-        }
-        .font(.system(size: 10).monospacedDigit())
-        .help("Points of this weekly quota used in the last 30 minutes, hour and 6 hours")
-    }
 
     private var bar: some View {
         GeometryReader { geometry in
@@ -280,15 +272,18 @@ private struct Gauge: View {
                     let elapsed = window.elapsedFraction(at: now)
                     Capsule().fill(.white.opacity(0.09)).frame(width: max(width * elapsed, 8), height: 8)
                     if window.used > 0 {
-                        // The last 6 h of use is a lighter tip on the fill; older use keeps the quota colour.
+                        // Shaded by age: older use in the quota colour, newer use brighter towards the right end.
+                        let color = levelColor(window.used)
                         let used = min(window.used, 100)
-                        let priorWidth = width * (used - min(window.recentPoints, used)) / 100
-                        let hasTip = width * min(window.recentPoints, used) / 100 >= 2
-                        Capsule().fill(hasTip ? recentColor(window.used) : levelColor(window.used))
-                            .frame(width: max(width * used / 100, 8), height: 8)
-                        if hasTip && priorWidth >= 8 {
-                            Capsule().fill(levelColor(window.used)).frame(width: priorWidth, height: 8)
+                        let fillWidth = max(width * used / 100, 8)
+                        HStack(spacing: 0) {
+                            ForEach(Array(window.ageBands.enumerated()), id: \.offset) { _, band in
+                                // Scaled to the fill, which a tiny usage stretches to its 8 pt minimum.
+                                Rectangle().fill(tinted(color, band.tint)).frame(width: fillWidth * band.points / used)
+                            }
                         }
+                        .frame(width: fillWidth, height: 8, alignment: .leading)
+                        .clipShape(Capsule())
                     }
                     RoundedRectangle(cornerRadius: 1)
                         .fill(.white)
@@ -300,6 +295,54 @@ private struct Gauge: View {
             .frame(height: 16)
         }
         .frame(height: 16)
+        .contentShape(Rectangle())
+        .onHover { inside in
+            hovering = inside
+            guard inside, let window, window.burn != nil, !window.idle else { return showsBreakdown = false }
+            Task { @MainActor in  // a short delay, so sweeping across the card does not flash popovers
+                try? await Task.sleep(for: .milliseconds(250))
+                if hovering { showsBreakdown = true }
+            }
+        }
+        .popover(isPresented: $showsBreakdown, arrowEdge: .bottom) {
+            if let window { Breakdown(window: window, now: now) }
+        }
+    }
+}
+
+/// The figures behind a weekly bar's shading, each beside its shade.
+private struct Breakdown: View {
+    let window: QuotaWindow
+    let now: Date
+
+    var body: some View {
+        let color = levelColor(window.used)
+        let burn = window.burn ?? []
+        // Spans reaching back before the window began all equal its whole use: say that once, at the end.
+        let age = window.elapsedFraction(at: now) * window.lengthSeconds
+        VStack(alignment: .leading, spacing: 5) {
+            Text("POINTS USED").font(.system(size: 9.5, weight: .bold, design: .rounded)).tracking(1.6).foregroundStyle(muted)
+                .padding(.bottom, 2)
+            ForEach(Array(burn.enumerated()).filter { Double($0.element.minutes) * 60 < age }, id: \.offset) { k, entry in
+                line(tinted(color, newestTint * (1 - Double(k) / Double(burn.count))), "Last \(entry.span)",
+                     entry.points.map { $0 < 1 ? "<1" : "+\(Int($0.rounded()))" } ?? "no history")
+            }
+            line(color, "Since reset (\(countdown(age)))", "\(Int(window.used.rounded()))")
+            Text("Brighter = used more recently").font(.system(size: 9.5)).foregroundStyle(muted).padding(.top, 2)
+        }
+        .font(.system(size: 11).monospacedDigit())
+        .padding(12)
+        .frame(width: 210)
+        .environment(\.colorScheme, .dark)
+    }
+
+    private func line(_ swatch: Color, _ label: String, _ value: String) -> some View {
+        HStack(spacing: 8) {
+            RoundedRectangle(cornerRadius: 2).fill(swatch).frame(width: 14, height: 8)
+            Text(label).foregroundStyle(.white.opacity(0.85))
+            Spacer()
+            Text(value).foregroundStyle(value == "no history" ? muted : .white)
+        }
     }
 }
 

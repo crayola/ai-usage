@@ -3,8 +3,8 @@
 
 Each bar spans a whole quota window: the fill is usage, `│` is now. Fill past the marker means usage is
 ahead of an even pace; a marker near the right end means the reset is close. Colour shows quota left only.
-The lighter tip of a weekly fill is what was used in the last 6 hours; the burn column gives the weekly points
-used in the last 30 minutes, hour and 6 hours, from a history of these snapshots (and Codex's session logs).
+Weekly fills are shaded by age: the brighter the part, the more recently it was used (last 30 minutes, hour,
+6 hours, then day by day). The ages come from a history of these snapshots and of Codex's session logs.
 
 Claude: the OAuth usage endpoint behind /usage, with Claude Code's Keychain token.
 Codex:  `account/rateLimits/read` on a short-lived `codex app-server` (what /status shows).
@@ -33,13 +33,13 @@ COLUMN_GAP = "  "
 
 CLAUDE_CACHE = Path.home() / ".cache" / "ai-usage" / "claude-usage.json"
 HISTORY = Path.home() / ".cache" / "ai-usage" / "history.jsonl"
-HISTORY_KEPT = timedelta(hours=24)
+HISTORY_KEPT = timedelta(days=7)  # a weekly window: nothing in it is older
 CODEX_SESSIONS = Path.home() / ".codex" / "sessions"
 
-# Burn: weekly points used over each span. The last one is also the lighter tip of the weekly bar.
-BURN_SPANS = [timedelta(minutes=30), timedelta(hours=1), timedelta(hours=6)]
+# Burn: weekly points used over each span, newest first. Each span's share of the fill gets its own shade.
+BURN_SPANS = [timedelta(minutes=30), timedelta(hours=1), timedelta(hours=6)] + [timedelta(days=d) for d in range(1, 7)]
 BURN_STALE_AFTER = timedelta(minutes=15)  # newest reading older than this: no burn rather than an old one
-BURN_CELL_WIDTH = 14  # "  30m   1h   6h"
+NEWEST_TINT = 0.6  # how far towards white the last 30 minutes go; older spans step down to the plain colour
 
 USE_COLOUR = sys.stdout.isatty() and "NO_COLOR" not in os.environ
 BLUE, AMBER, RED = "79b8ff", "e3b341", "f85149"
@@ -52,6 +52,19 @@ class Window:
     resets_at: datetime | None
     length: timedelta
     burn: list[float | None] | None = None  # points used over each of BURN_SPANS; weekly windows only
+
+    def age_bands(self):
+        """Points of the fill per age band, oldest first: (tint, points). Spans without history merge into older use."""
+        used = min(self.used, 100)
+        cumulative, total = [], 0
+        for points in self.burn or []:
+            total = min(max(total, points if points is not None else total), used)
+            cumulative.append(total)
+        bands = [(0.0, used - (cumulative[-1] if cumulative else 0))]
+        for k in reversed(range(len(cumulative))):
+            newer = cumulative[k - 1] if k else 0
+            bands.append((NEWEST_TINT * (1 - k / len(BURN_SPANS)), cumulative[k] - newer))
+        return bands
 
 
 @dataclass
@@ -79,6 +92,7 @@ class Reading:
     series: str
     used: float
     resets_at: float | None
+    source: str = "poll"  # or "codex-log"
 
 
 def series_name(tool, row_key, window_name):
@@ -111,18 +125,23 @@ def is_idle(window, now):
 
 def bar(window, now):
     colour = level_colour(window.used)
-    used = min(window.used, 100)
-    recent = (window.burn or [None])[-1] or 0
-    halves = round(used / 100 * BAR_WIDTH * 2)
-    prior_halves = min(round(max(used - recent, 0) / 100 * BAR_WIDTH * 2), halves)
+    halves = round(min(window.used, 100) / 100 * BAR_WIDTH * 2)
     full, has_half = divmod(halves, 2)
     elapsed = 1 - (window.resets_at - now) / window.length
     marker = min(max(int(elapsed * BAR_WIDTH), 0), BAR_WIDTH - 1)
     if has_half and marker == full and marker < BAR_WIDTH - 1:
         marker += 1  # keep a small usage visible instead of hiding it under the marker
 
-    def half(h):  # colour of one half-cell: older use, recent use (lighter tip) or empty
-        return colour if h < prior_halves else lighter(colour) if h < halves else None
+    # Where each age band ends, in half-cells from the left: the newest use is the brightest, at the right end.
+    ends, position = [], 0.0
+    for tint, points in window.age_bands():
+        position += points
+        ends.append((round(position / 100 * BAR_WIDTH * 2), tint))
+
+    def half(h):  # colour of one half-cell, or None past the fill
+        if h >= halves:
+            return None
+        return next((lighter(colour, tint) for end, tint in ends if h < end), lighter(colour, ends[-1][1]))
 
     cells = []
     for i in range(BAR_WIDTH):
@@ -135,19 +154,6 @@ def bar(window, now):
             cells.append(paint("▌", fg=left))
         else:
             cells.append(paint("·", fg=TRACK))
-    return "".join(cells)
-
-
-def burn_cell(window, now):
-    if window is None or window.burn is None or is_idle(window, now):
-        return " " * BURN_CELL_WIDTH
-
-    cells = []
-    for value, width in zip(window.burn, (4, 5, 5)):
-        if value is not None and value >= 1:
-            cells.append(f"+{value:.0f}".rjust(width))
-        else:  # no history yet, or less than whole-point resolution
-            cells.append(paint(("—" if value is None else "<1").rjust(width), fg=MUTED))
     return "".join(cells)
 
 
@@ -291,12 +297,12 @@ def agy():
 
 
 def update_history(reports, now):
-    """Add this snapshot's fresh readings to the history, drop old ones, and return all of them."""
-    new = [Reading(now.timestamp(), series_name(tool, row.key, name), window.used,
-                   window.resets_at.timestamp() if window.resets_at else None)
+    """Add this snapshot's fresh weekly readings and Codex's new log entries to the history, drop old ones,
+    and return all of them."""
+    new = [Reading(now.timestamp(), series_name(tool, row.key, "weekly"), row.weekly.used,
+                   row.weekly.resets_at.timestamp() if row.weekly.resets_at else None)
            for tool, report in reports.items() if report.fresh
-           for row in report.rows
-           for name, window in (("five_hour", row.five_hour), ("weekly", row.weekly)) if window]
+           for row in report.rows if row.weekly]
     HISTORY.parent.mkdir(parents=True, exist_ok=True)
     with HISTORY.open("a+") as file:
         fcntl.flock(file, fcntl.LOCK_EX)  # the app and a terminal run can overlap
@@ -308,20 +314,26 @@ def update_history(reports, now):
             except (ValueError, TypeError):
                 continue  # a line cut short by a crash
         cutoff = (now - HISTORY_KEPT).timestamp()
-        if readings and readings[0].t < cutoff - 3600:  # prune about once an hour, not on every run
+        if readings and min(r.t for r in readings) < cutoff - 3600:  # prune about once an hour, not every run
             readings = [r for r in readings if r.t >= cutoff]
             file.seek(0)
             file.truncate()
             file.writelines(json.dumps(r.__dict__) + "\n" for r in readings)
+        # A week of Codex logs is hundreds of MB: import them once, then only the sessions touched since.
+        imported = [r for r in readings if r.source == "codex-log"]
+        since = max((r.t - 600 for r in imported), default=cutoff)
+        seen = {(r.series, r.t) for r in imported}
+        try:
+            new += [r for r in codex_log_readings(since) if (r.series, r.t) not in seen]
+        except Exception as error:  # noqa: BLE001 - the polled readings still count
+            print(f"ai-usage: skipped Codex session logs: {error}", file=sys.stderr)
         file.writelines(json.dumps(r.__dict__) + "\n" for r in new)
     return readings + new
 
 
-def codex_log_readings(since):
+def codex_log_readings(cutoff):
     """Codex logs its rate limits after every turn: a history from before this tool ran, finer than polling."""
     readings = []
-    cutoff = since.timestamp()
-    names = {300: "five_hour", 10080: "weekly"}
     for path in CODEX_SESSIONS.glob("*/*/*/*.jsonl"):
         if path.stat().st_mtime < cutoff:
             continue
@@ -339,9 +351,9 @@ def codex_log_readings(since):
                     continue
                 for key in ("primary", "secondary"):
                     data = limits.get(key) or {}
-                    if data.get("window_minutes") in names and data.get("used_percent") is not None:
-                        readings.append(Reading(t, series_name("Codex", "Codex", names[data["window_minutes"]]),
-                                                data["used_percent"], data.get("resets_at")))
+                    if data.get("window_minutes") == 10080 and data.get("used_percent") is not None:
+                        readings.append(Reading(t, series_name("Codex", "Codex", "weekly"), data["used_percent"],
+                                                data.get("resets_at"), source="codex-log"))
     return readings
 
 
@@ -356,10 +368,16 @@ def burn(readings, now, length):
     """Points used over each of BURN_SPANS, ending at the newest reading; None where history does not reach."""
     if not readings or now.timestamp() - readings[-1].t > BURN_STALE_AFTER.total_seconds():
         return None
-    end = readings[-1].t
+    latest = readings[-1]
+    end = latest.t
+    # A window starts from 0, so a span reaching back past its start covers all of it: exact, with no history.
+    window_start = latest.resets_at - length.total_seconds() if latest.resets_at else None
     result = []
     for span in BURN_SPANS:
         target = end - span.total_seconds()
+        if window_start is not None and target <= window_start:
+            result.append(latest.used)
+            continue
         tolerance = max(300, span.total_seconds() * 0.1)  # the app polls every 5 minutes
         start = min(range(len(readings)), key=lambda i: abs(readings[i].t - target))
         if abs(readings[start].t - target) > tolerance:
@@ -413,16 +431,10 @@ def main():
     sources = {"Claude Code": claude, "Codex": codex, "agy": agy}
     with ThreadPoolExecutor() as pool:
         futures = {name: pool.submit(safely, fetch) for name, fetch in sources.items()}
-        codex_logs = pool.submit(codex_log_readings, datetime.now(timezone.utc) - timedelta(hours=7))
     reports = {name: future.result() for name, future in futures.items()}
     now = datetime.now(timezone.utc)
     try:  # burn is an extra: a broken history must not cost the snapshot
-        readings = update_history(reports, now)
-        try:
-            readings += codex_logs.result()
-        except Exception as error:  # noqa: BLE001
-            print(f"ai-usage: skipped Codex session logs: {error}", file=sys.stderr)
-        add_burn(reports, readings, now)
+        add_burn(reports, update_history(reports, now), now)
     except Exception as error:  # noqa: BLE001
         print(f"ai-usage: no burn figures: {error}", file=sys.stderr)
     if "--json" in sys.argv:
@@ -430,8 +442,7 @@ def main():
         return
 
     print(" " * LABEL_WIDTH + paint("5-hour".ljust(FIVE_HOUR_CELL_WIDTH), bold=True) + COLUMN_GAP
-          + paint("weekly".ljust(WEEKLY_CELL_WIDTH), bold=True) + COLUMN_GAP
-          + paint(f"{'30m':>4}{'1h':>5}{'6h':>5}", bold=True))
+          + paint("weekly".ljust(WEEKLY_CELL_WIDTH - 13), bold=True) + paint("█ used  │ now", fg=MUTED))
     for name, report in reports.items():
         if report.error:
             print(name.ljust(LABEL_WIDTH) + paint(f"unavailable: {report.error}", fg=RED))
@@ -439,10 +450,12 @@ def main():
             all_idle = all(w is None or is_idle(w, now) for w in (row.five_hour, row.weekly))
             line = (paint(row.label.ljust(LABEL_WIDTH), fg=MUTED if all_idle else None, bold=not all_idle)
                     + cell(row.five_hour, FIVE_HOUR_CELL_WIDTH, now) + COLUMN_GAP
-                    + cell(row.weekly, WEEKLY_CELL_WIDTH, now) + COLUMN_GAP + burn_cell(row.weekly, now))
+                    + cell(row.weekly, WEEKLY_CELL_WIDTH, now))
             print(line.rstrip())
-    print(" " * LABEL_WIDTH + paint("█ used  ", fg=MUTED) + paint("█", fg=lighter(BLUE))
-          + paint(" used in the last 6h  │ now  ·  30m 1h 6h: weekly points used in that time", fg=MUTED))
+    shades = "".join(paint("█", fg=lighter(BLUE, NEWEST_TINT * (1 - k / len(BURN_SPANS))))
+                     for k in reversed(range(0, len(BURN_SPANS) + 1, 3)))
+    print(" " * LABEL_WIDTH + " " * (FIVE_HOUR_CELL_WIDTH + len(COLUMN_GAP))
+          + paint("weekly: older ", fg=MUTED) + shades + paint(" used more recently", fg=MUTED))
 
     notes = [note for report in reports.values() for note in report.notes]
     if notes:

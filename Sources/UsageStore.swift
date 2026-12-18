@@ -30,8 +30,17 @@ struct Burn: Decodable, Hashable {
     let minutes: Int
     let points: Double?
 
-    var span: String { minutes < 60 ? "\(minutes)m" : "\(minutes / 60)h" }
+    var span: String { minutes < 60 ? "\(minutes)m" : minutes < 1_440 ? "\(minutes / 60)h" : "\(minutes / 1_440)d" }
 }
+
+/// One stretch of a fill, by how long ago it was used: tint 0 is the plain quota colour, higher is brighter.
+struct AgeBand {
+    let tint: Double
+    let points: Double
+}
+
+/// How far towards white the newest use goes; older spans step down to the plain colour.
+let newestTint = 0.6
 
 struct QuotaWindow: Decodable {
     let used: Double
@@ -40,8 +49,22 @@ struct QuotaWindow: Decodable {
     let idle: Bool
     let burn: [Burn]?
 
-    /// Points used over the longest burn span (6 h): the lighter tip of the bar.
-    var recentPoints: Double { burn?.last?.points ?? 0 }
+    /// The fill split by age, oldest first. A span without history merges into the older use.
+    var ageBands: [AgeBand] {
+        let used = min(self.used, 100)
+        let burn = self.burn ?? []
+        var total = 0.0
+        let cumulative = burn.map { entry -> Double in
+            total = min(max(total, entry.points ?? total), used)
+            return total
+        }
+        var bands = [AgeBand(tint: 0, points: used - (cumulative.last ?? 0))]
+        for k in cumulative.indices.reversed() {
+            let tint = newestTint * (1 - Double(k) / Double(burn.count))
+            bands.append(AgeBand(tint: tint, points: cumulative[k] - (k > 0 ? cumulative[k - 1] : 0)))
+        }
+        return bands
+    }
 
     var resetDate: Date? { resetsAt.map(Date.init(timeIntervalSince1970:)) }
     var isWeekly: Bool { lengthSeconds > 86_400 }
