@@ -1,0 +1,151 @@
+import Foundation
+
+struct UsageSnapshot: Decodable {
+    let generatedAt: Double
+    let tools: [Tool]
+}
+
+struct Tool: Decodable, Identifiable {
+    let name: String
+    let error: String?
+    let rows: [Row]
+    let notes: [Note]
+    var id: String { name }
+}
+
+struct Row: Decodable, Identifiable {
+    let label: String
+    let fiveHour: QuotaWindow?
+    let weekly: QuotaWindow?
+    var id: String { label }
+}
+
+struct Note: Decodable, Hashable {
+    let label: String
+    let text: String
+}
+
+struct QuotaWindow: Decodable {
+    let used: Double
+    let resetsAt: Double?
+    let lengthSeconds: Double
+    let idle: Bool
+
+    var resetDate: Date? { resetsAt.map(Date.init(timeIntervalSince1970:)) }
+    var isWeekly: Bool { lengthSeconds > 86_400 }
+
+    func timeLeft(at now: Date) -> TimeInterval { max(resetDate.map { $0.timeIntervalSince(now) } ?? 0, 0) }
+    func elapsedFraction(at now: Date) -> Double { min(max(1 - timeLeft(at: now) / lengthSeconds, 0), 1) }
+    func resetIsClose(at now: Date) -> Bool { timeLeft(at: now) < (isWeekly ? 86_400 : 3_600) }
+}
+
+/// One quota window together with where it comes from, for the summary and the menu-bar title.
+struct RankedWindow {
+    let tool: String
+    let row: String
+    let title: String
+    let window: QuotaWindow
+}
+
+extension UsageSnapshot {
+    var activeWindows: [RankedWindow] {
+        tools.flatMap { tool in
+            tool.rows.flatMap { row -> [RankedWindow] in
+                let label = row.label == tool.name ? tool.name : "\(tool.name) · \(row.label.replacingOccurrences(of: "\(tool.name) ", with: ""))"
+                return [("5-hour", row.fiveHour), ("weekly", row.weekly)].compactMap { title, window in
+                    guard let window, !window.idle else { return nil }
+                    return RankedWindow(tool: tool.name, row: label, title: title, window: window)
+                }
+            }
+        }
+    }
+
+    var tightest: RankedWindow? { activeWindows.max { $0.window.used < $1.window.used } }
+}
+
+@MainActor
+final class UsageStore: ObservableObject {
+    @Published var snapshot: UsageSnapshot?
+    @Published var errorMessage: String?
+    @Published var isRefreshing = false
+    @Published var now = Date()
+    var didChange: (() -> Void)?
+
+    private var lastRefresh: Date?
+    private var timers: [Timer] = []
+
+    init(previewSnapshot: UsageSnapshot? = nil, previewDate: Date? = nil) {
+        snapshot = previewSnapshot
+        if let previewDate { now = previewDate }
+    }
+
+    func start() {
+        refresh()
+        timers = [
+            // The Claude usage endpoint rate-limits quickly, so poll gently.
+            Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { _ in Task { @MainActor in self.refresh() } },
+            Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in Task { @MainActor in self.now = Date() } }
+        ]
+    }
+
+    func refreshIfStale() {
+        now = Date()
+        if lastRefresh.map({ now.timeIntervalSince($0) > 60 }) ?? true { refresh() }
+    }
+
+    func refresh() {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        Task.detached {
+            let result = Self.runScript()
+            await MainActor.run {
+                switch result {
+                case .success(let snapshot):
+                    self.snapshot = snapshot
+                    self.errorMessage = nil
+                case .failure(let error):
+                    self.errorMessage = error.localizedDescription
+                }
+                self.lastRefresh = Date()
+                self.now = Date()
+                self.isRefreshing = false
+                self.didChange?()
+            }
+        }
+    }
+
+    private struct ScriptError: LocalizedError {
+        let errorDescription: String?
+    }
+
+    nonisolated private static func runScript() -> Result<UsageSnapshot, Error> {
+        guard let script = Bundle.main.url(forResource: "ai-usage", withExtension: nil),
+              let python = Bundle.main.object(forInfoDictionaryKey: "AIUsagePython") as? String else {
+            return .failure(ScriptError(errorDescription: "The app bundle is missing its script; rebuild it."))
+        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: python)
+        process.arguments = [script.path, "--json"]
+        // Apps start with a bare PATH; codex and agy live in Homebrew.
+        var environment = ProcessInfo.processInfo.environment
+        environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        process.environment = environment
+        let output = Pipe()
+        let errors = Pipe()
+        process.standardOutput = output
+        process.standardError = errors
+        do { try process.run() } catch { return .failure(error) }
+        // A hung app-server must not freeze the widget forever.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 90) { if process.isRunning { process.terminate() } }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        let errorText = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            let reason = errorText.split(separator: "\n").last.map(String.init) ?? "exit \(process.terminationStatus)"
+            return .failure(ScriptError(errorDescription: "ai-usage failed: \(reason)"))
+        }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return Result { try decoder.decode(UsageSnapshot.self, from: data) }
+    }
+}

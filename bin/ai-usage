@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""One-glance quota snapshot for Claude Code, Codex and agy.
+
+Each bar spans a whole quota window: the fill is usage, `│` is now. Fill past the marker means usage is
+ahead of an even pace; a marker near the right end means the reset is close. Colour shows quota left only.
+
+Claude: the OAuth usage endpoint behind /usage, with Claude Code's Keychain token.
+Codex:  `account/rateLimits/read` on a short-lived `codex app-server` (what /status shows).
+agy:    `agy usage`.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+FIVE_HOURS = timedelta(hours=5)
+WEEK = timedelta(days=7)
+LABEL_WIDTH = 16
+BAR_WIDTH = 16
+FIVE_HOUR_CELL_WIDTH = BAR_WIDTH + 12  # bar, " 100%", "  4h44"
+WEEKLY_CELL_WIDTH = BAR_WIDTH + 16  # bar, " 100%", "  1d20h Sun"
+COLUMN_GAP = "  "
+
+CLAUDE_CACHE = Path.home() / ".cache" / "ai-usage" / "claude-usage.json"
+
+USE_COLOUR = sys.stdout.isatty() and "NO_COLOR" not in os.environ
+BLUE, AMBER, RED = "79b8ff", "e3b341", "f85149"
+WHITE, MUTED, TRACK, BACKGROUND = "e6edf3", "8b949e", "484f58", "0d1117"
+
+
+@dataclass
+class Window:
+    used: float
+    resets_at: datetime | None
+    length: timedelta
+
+
+@dataclass
+class Report:
+    rows: list[tuple[str, Window | None, Window | None]] = field(default_factory=list)  # label, 5 h, weekly
+    notes: list[tuple[str, str]] = field(default_factory=list)  # label, text
+    error: str | None = None
+
+
+def paint(text, fg=None, bg=None, bold=False):
+    if not USE_COLOUR:
+        return text
+    codes = ["1"] if bold else []
+    codes += [f"{layer};2;{int(hex_colour[0:2], 16)};{int(hex_colour[2:4], 16)};{int(hex_colour[4:6], 16)}"
+              for layer, hex_colour in (("38", fg), ("48", bg)) if hex_colour]
+    return f"\033[{';'.join(codes)}m{text}\033[0m"
+
+
+def level_colour(used):
+    return RED if used >= 90 else AMBER if used >= 75 else BLUE
+
+
+def is_idle(window, now):
+    # A window starts at first use; until then its reset sits a full window away, or is not reported at all.
+    return window.resets_at is None or (window.used == 0 and window.resets_at - now >= window.length * 0.99)
+
+
+def bar(window, now):
+    colour = level_colour(window.used)
+    halves = round(min(window.used, 100) / 100 * BAR_WIDTH * 2)
+    full, has_half = divmod(halves, 2)
+    elapsed = 1 - (window.resets_at - now) / window.length
+    marker = min(max(int(elapsed * BAR_WIDTH), 0), BAR_WIDTH - 1)
+    if has_half and marker == full and marker < BAR_WIDTH - 1:
+        marker += 1  # keep a small usage visible instead of hiding it under the marker
+    cells = []
+    for i in range(BAR_WIDTH):
+        if i == marker:
+            cells.append(paint("│", fg=BACKGROUND, bg=colour) if i < full else paint("│", fg=WHITE, bold=True))
+        elif i < full:
+            cells.append(paint("█", fg=colour))
+        elif i == full and has_half:
+            cells.append(paint("▌", fg=colour))
+        else:
+            cells.append(paint("·", fg=TRACK))
+    return "".join(cells)
+
+
+def countdown(window, now):
+    seconds = max(int((window.resets_at - now).total_seconds()), 0)
+    days, rest = divmod(seconds, 86400)
+    hours, minutes = rest // 3600, rest % 3600 // 60
+    span = f"{days}d{hours:02d}h" if days else f"{hours}h{minutes:02d}" if hours else f"{minutes}m"
+    if window.length == FIVE_HOURS:
+        return f"{span:>5}"
+    return f"{span:>5} {window.resets_at.astimezone().strftime('%a')}"
+
+
+def cell(window, width, now):
+    if window is None:
+        return " " * width
+    if is_idle(window, now):
+        return paint("idle".ljust(width), fg=MUTED)
+    percent = f"{window.used:>3.0f}%"
+    percent = paint(percent, fg=level_colour(window.used), bold=window.used >= 90) if window.used >= 75 else percent
+    soon = window.resets_at - now < (timedelta(hours=1) if window.length == FIVE_HOURS else timedelta(days=1))
+    reset = countdown(window, now).ljust(width - BAR_WIDTH - 7)
+    reset = paint(reset, fg=WHITE, bold=True) if soon else paint(reset, fg=MUTED)
+    return f"{bar(window, now)} {percent}  {reset}"
+
+
+def claude():
+    raw = subprocess.run(
+        ["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    token = json.loads(raw)["claudeAiOauth"]["accessToken"]
+    # curl, not urllib: it trusts the macOS keychain CAs. Headers come on stdin to keep the token out of `ps`.
+    response = subprocess.run(
+        ["curl", "-sS", "--max-time", "15", "-w", "\n%{http_code}", "-H", "@-",
+         "https://api.anthropic.com/api/oauth/usage"],
+        input=f"Authorization: Bearer {token}\nanthropic-beta: oauth-2025-04-20\n",
+        capture_output=True, text=True, check=True,
+    ).stdout
+    body, status = response.rsplit("\n", 1)
+    if status == "401":
+        # Refreshing here would rotate Claude Code's refresh token behind its back.
+        return Report(error="token expired: run any `claude` command once to refresh it")
+    label = "Claude Code"
+    if status == "200":
+        CLAUDE_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        CLAUDE_CACHE.write_text(body)
+    elif status == "429" and CLAUDE_CACHE.exists():
+        # The endpoint rate-limits quickly; fall back to the last answer and say how old it is.
+        age = datetime.now() - datetime.fromtimestamp(CLAUDE_CACHE.stat().st_mtime)
+        label = f"Claude ({int(age.total_seconds() // 60)}m old)"
+        body = CLAUDE_CACHE.read_text()
+    elif status == "429":
+        return Report(error="rate-limited: try again in a minute")
+    else:
+        return Report(error=f"HTTP {status}: {' '.join(body.split())[:60]}")
+    usage = json.loads(body)
+
+    def window(key, length):
+        data = usage.get(key)
+        if not data:
+            return None
+        resets_at = datetime.fromisoformat(data["resets_at"]) if data.get("resets_at") else None
+        return Window(data["utilization"], resets_at, length)
+
+    report = Report(rows=[(label, window("five_hour", FIVE_HOURS), window("seven_day", WEEK))])
+    for key, label in [("seven_day_opus", "  Opus"), ("seven_day_sonnet", "  Sonnet")]:
+        if usage.get(key):
+            report.rows.append((label, None, window(key, WEEK)))
+    extra = usage.get("extra_usage")
+    if extra and extra.get("is_enabled"):
+        scale = 10 ** extra.get("decimal_places", 2)
+        report.notes.append(("Claude Code", f"extra usage {extra['used_credits'] / scale:.2f} / "
+                             f"{extra['monthly_limit'] / scale:.2f} {extra['currency']} this month "
+                             f"({extra['utilization']:.0f}%)"))
+    return report
+
+
+def codex():
+    requests = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+         "params": {"clientInfo": {"name": "ai-usage", "version": "1"}}},
+        {"jsonrpc": "2.0", "method": "initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read"},
+    ]
+    server = subprocess.Popen(
+        [shutil.which("codex") or "codex", "app-server"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+    )
+    try:
+        server.stdin.write("".join(json.dumps(r) + "\n" for r in requests))
+        server.stdin.flush()
+        for line in server.stdout:
+            message = json.loads(line)
+            if message.get("id") == 2:
+                break
+        else:
+            return Report(error="app-server exited without answering")
+    finally:
+        server.kill()
+
+    if "error" in message:
+        return Report(error=str(message["error"].get("message", message["error"])))
+    limits = message["result"]["rateLimits"]
+    windows = {}
+    for key in ("primary", "secondary"):
+        data = limits.get(key)
+        if data:
+            resets_at = datetime.fromtimestamp(data["resetsAt"], timezone.utc) if data.get("resetsAt") else None
+            length = timedelta(minutes=data["windowDurationMins"])
+            windows[length] = Window(data["usedPercent"], resets_at, length)
+    report = Report(rows=[("Codex", windows.get(FIVE_HOURS), windows.get(WEEK))])
+
+    extras = []
+    credits = limits.get("credits") or {}
+    if credits.get("hasCredits") and not credits.get("unlimited"):
+        extras.append(f"{float(credits['balance']):,.2f} credits")
+    free_resets = (message["result"].get("rateLimitResetCredits") or {}).get("availableCount")
+    if free_resets:
+        extras.append(f"{free_resets} free reset{'s' if free_resets > 1 else ''} available")
+    if extras:
+        report.notes.append(("Codex", " · ".join(extras)))
+    return report
+
+
+def agy():
+    output = subprocess.run(["agy", "usage"], capture_output=True, text=True, timeout=30, check=True).stdout
+    groups = {}
+    for line in output.strip().splitlines():
+        group, limit, remaining, reset = (line.split("\t") + [""] * 4)[:4]
+        length = FIVE_HOURS if "Five Hour" in limit else WEEK
+        resets_at = datetime.fromisoformat(reset.replace("Z", "+00:00")) if reset else None
+        groups.setdefault(group, {})[length] = Window(100 - float(remaining.rstrip("%")), resets_at, length)
+    rows = []
+    for group, windows in groups.items():
+        short_name = group.removesuffix(" Models").removesuffix(" models").replace(" and ", "/")
+        rows.append((f"agy {short_name}", windows.get(FIVE_HOURS), windows.get(WEEK)))
+    return Report(rows=rows)
+
+
+def safely(fetch):
+    try:
+        return fetch()
+    except Exception as error:  # noqa: BLE001 - one failing tool must not hide the others
+        return Report(error=str(error))
+
+
+def window_json(window, now):
+    if window is None:
+        return None
+    return {"used": window.used, "resets_at": window.resets_at.timestamp() if window.resets_at else None,
+            "length_seconds": window.length.total_seconds(), "idle": is_idle(window, now)}
+
+
+def print_json(reports, now):
+    """Machine-readable snapshot for the AI Usage menu-bar app."""
+    print(json.dumps({"generated_at": now.timestamp(), "tools": [
+        {"name": name, "error": report.error,
+         "rows": [{"label": label, "five_hour": window_json(five_hour, now), "weekly": window_json(weekly, now)}
+                  for label, five_hour, weekly in report.rows],
+         "notes": [{"label": label, "text": text} for label, text in report.notes]}
+        for name, report in reports.items()]}))
+
+
+def main():
+    sources = {"Claude Code": claude, "Codex": codex, "agy": agy}
+    with ThreadPoolExecutor() as pool:
+        futures = {name: pool.submit(safely, fetch) for name, fetch in sources.items()}
+    reports = {name: future.result() for name, future in futures.items()}
+    now = datetime.now(timezone.utc)
+    if "--json" in sys.argv:
+        print_json(reports, now)
+        return
+
+    legend = paint("█ used  │ now", fg=MUTED)
+    print(" " * LABEL_WIDTH + paint("5-hour".ljust(FIVE_HOUR_CELL_WIDTH), bold=True) + COLUMN_GAP
+          + paint("weekly".ljust(WEEKLY_CELL_WIDTH - 13), bold=True) + legend)
+    for name, report in reports.items():
+        if report.error:
+            print(name.ljust(LABEL_WIDTH) + paint(f"unavailable: {report.error}", fg=RED))
+        for label, five_hour, weekly in report.rows:
+            all_idle = all(w is None or is_idle(w, now) for w in (five_hour, weekly))
+            line = (paint(label.ljust(LABEL_WIDTH), fg=MUTED if all_idle else None, bold=not all_idle)
+                    + cell(five_hour, FIVE_HOUR_CELL_WIDTH, now) + COLUMN_GAP + cell(weekly, WEEKLY_CELL_WIDTH, now))
+            print(line.rstrip())
+
+    notes = [note for report in reports.values() for note in report.notes]
+    if notes:
+        print()
+        for label, text in notes:
+            print(paint(label.ljust(LABEL_WIDTH), fg=MUTED) + text)
+
+
+if __name__ == "__main__":
+    main()
