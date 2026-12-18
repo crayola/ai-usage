@@ -9,15 +9,18 @@ private let warm = Color(red: 1, green: 0.80, blue: 0.45)
 private let coral = Color(red: 1, green: 0.47, blue: 0.43)
 private let sky = Color(red: 0.49, green: 0.73, blue: 0.97)
 private let muted = Color(red: 0.58, green: 0.67, blue: 0.66)
-private let panel = Color(red: 0.035, green: 0.082, blue: 0.079)
+let panel = Color(red: 0.035, green: 0.082, blue: 0.079)
 
 /// Colour says how much quota is left, never pace: a busy weekday must not look like an alarm.
 func levelColor(_ used: Double) -> Color { used >= 90 ? coral : used >= 75 ? warm : sky }
 
-/// Recent use: the same hue, lighter, so it never reads as a pace warning.
+/// Age of use: the same hue towards white (tint > 0) or the panel (tint < 0), so it never reads as a pace warning.
 func tinted(_ color: Color, _ tint: Double) -> Color {
     let base = NSColor(color)
-    return tint > 0 ? Color(nsColor: base.blended(withFraction: tint, of: .white) ?? base) : color
+    guard tint != 0, let shaded = base.blended(withFraction: abs(tint), of: tint > 0 ? .white : NSColor(panel)) else {
+        return color
+    }
+    return Color(nsColor: shaded)
 }
 
 private func countdown(_ seconds: TimeInterval) -> String {
@@ -206,7 +209,7 @@ struct UsageView: View {
             }
             HStack(spacing: 6) {
                 HStack(spacing: 0) {
-                    ForEach([0, 0.2, 0.4, newestTint], id: \.self) { tint in
+                    ForEach([olderTint, ageTints[5], ageTints[3], ageTints[1], ageTints[0]], id: \.self) { tint in
                         Rectangle().fill(tinted(sky, tint)).frame(width: 4, height: 5)
                     }
                 }
@@ -272,14 +275,18 @@ private struct Gauge: View {
                     let elapsed = window.elapsedFraction(at: now)
                     Capsule().fill(.white.opacity(0.09)).frame(width: max(width * elapsed, 8), height: 8)
                     if window.used > 0 {
-                        // Shaded by age: older use in the quota colour, newer use brighter towards the right end.
+                        // Shaded by age: darker for older use, brighter for newer, with a thin dark line between spans.
                         let color = levelColor(window.used)
                         let used = min(window.used, 100)
                         let fillWidth = max(width * used / 100, 8)
+                        let bands = window.ageBands.filter { fillWidth * $0.points / used >= 0.5 }
                         HStack(spacing: 0) {
-                            ForEach(Array(window.ageBands.enumerated()), id: \.offset) { _, band in
+                            ForEach(Array(bands.enumerated()), id: \.offset) { index, band in
                                 // Scaled to the fill, which a tiny usage stretches to its 8 pt minimum.
                                 Rectangle().fill(tinted(color, band.tint)).frame(width: fillWidth * band.points / used)
+                                    .overlay(alignment: .trailing) {
+                                        if index < bands.count - 1 { Rectangle().fill(panel.opacity(0.85)).frame(width: 1) }
+                                    }
                             }
                         }
                         .frame(width: fillWidth, height: 8, alignment: .leading)
@@ -324,11 +331,13 @@ private struct Breakdown: View {
             Text("POINTS USED").font(.system(size: 9.5, weight: .bold, design: .rounded)).tracking(1.6).foregroundStyle(muted)
                 .padding(.bottom, 2)
             ForEach(Array(burn.enumerated()).filter { Double($0.element.minutes) * 60 < age }, id: \.offset) { k, entry in
-                line(tinted(color, newestTint * (1 - Double(k) / Double(burn.count))), "Last \(entry.span)",
-                     entry.points.map { $0 < 1 ? "<1" : "+\(Int($0.rounded()))" } ?? "no history")
+                line(tinted(color, ageTints[min(k, ageTints.count - 1)]), "Last \(entry.span)", entry.label)
             }
-            line(color, "Since reset (\(countdown(age)))", "\(Int(window.used.rounded()))")
-            Text("Brighter = used more recently").font(.system(size: 9.5)).foregroundStyle(muted).padding(.top, 2)
+            line(tinted(color, olderTint), "Since reset (\(countdown(age)))", "\(Int(window.used.rounded()))")
+            Text(burn.contains { $0.atLeast == true }
+                 ? "Brighter = used more recently\n≥ = the history starts inside that span"
+                 : "Brighter = used more recently")
+                .font(.system(size: 9.5)).foregroundStyle(muted).padding(.top, 2)
         }
         .font(.system(size: 11).monospacedDigit())
         .padding(12)

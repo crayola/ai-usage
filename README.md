@@ -9,7 +9,8 @@ left (amber from 75 %, red from 90 %), never pace.
 Weekly fills are shaded by age: the brighter a stretch, the more recently it was used (last 30 minutes, hour,
 6 hours, then day by day back to 6 days); hover a weekly bar in the app for the points behind each shade. Every
 run adds its readings to `~/.cache/ai-usage/history.jsonl` (kept 7 days) and imports Codex's own session logs,
-so until there is history, use of unknown age shows in the older shades. Spans reaching back past the window's
+and a span the history only partly covers counts from its first reading, a minimum shown as `≥`; use of
+unknown age shows in the darkest shade. Spans reaching back past the window's
 start are exact without history: the window began at 0. Codex and agy report whole points, Claude tenths.
 
 ## Terminal

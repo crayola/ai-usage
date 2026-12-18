@@ -29,6 +29,14 @@ struct Note: Decodable, Hashable {
 struct Burn: Decodable, Hashable {
     let minutes: Int
     let points: Double?
+    /// The history starts inside this span, so `points` is a minimum.
+    let atLeast: Bool?
+
+    var label: String {
+        guard let points else { return "no history" }
+        if points < 1 { return "<1" }
+        return (atLeast == true ? "≥ +" : "+") + "\(Int(points.rounded()))"
+    }
 
     var span: String { minutes < 60 ? "\(minutes)m" : minutes < 1_440 ? "\(minutes / 60)h" : "\(minutes / 1_440)d" }
 }
@@ -39,8 +47,11 @@ struct AgeBand {
     let points: Double
 }
 
-/// How far towards white the newest use goes; older spans step down to the plain colour.
-let newestTint = 0.6
+/// Shade per burn span, newest first: above 0 towards white, below 0 towards the background; 0 is the plain
+/// quota colour, about a day old. Big steps among the recent spans, where the contrast matters most.
+let ageTints = [0.62, 0.42, 0.2, 0, -0.14, -0.26, -0.36, -0.44, -0.5]
+/// Use older than every span, or of unknown age.
+let olderTint = -0.55
 
 struct QuotaWindow: Decodable {
     let used: Double
@@ -52,16 +63,16 @@ struct QuotaWindow: Decodable {
     /// The fill split by age, oldest first. A span without history merges into the older use.
     var ageBands: [AgeBand] {
         let used = min(self.used, 100)
-        let burn = self.burn ?? []
+        guard let burn else { return [AgeBand(tint: 0, points: used)] }  // no ages known (5-hour): plain colour
         var total = 0.0
         let cumulative = burn.map { entry -> Double in
             total = min(max(total, entry.points ?? total), used)
             return total
         }
-        var bands = [AgeBand(tint: 0, points: used - (cumulative.last ?? 0))]
+        var bands = [AgeBand(tint: olderTint, points: used - (cumulative.last ?? 0))]
         for k in cumulative.indices.reversed() {
-            let tint = newestTint * (1 - Double(k) / Double(burn.count))
-            bands.append(AgeBand(tint: tint, points: cumulative[k] - (k > 0 ? cumulative[k - 1] : 0)))
+            bands.append(AgeBand(tint: ageTints[min(k, ageTints.count - 1)],
+                                 points: cumulative[k] - (k > 0 ? cumulative[k - 1] : 0)))
         }
         return bands
     }

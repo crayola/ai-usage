@@ -39,7 +39,10 @@ CODEX_SESSIONS = Path.home() / ".codex" / "sessions"
 # Burn: weekly points used over each span, newest first. Each span's share of the fill gets its own shade.
 BURN_SPANS = [timedelta(minutes=30), timedelta(hours=1), timedelta(hours=6)] + [timedelta(days=d) for d in range(1, 7)]
 BURN_STALE_AFTER = timedelta(minutes=15)  # newest reading older than this: no burn rather than an old one
-NEWEST_TINT = 0.6  # how far towards white the last 30 minutes go; older spans step down to the plain colour
+# Shade per span, newest first: above 0 towards white, below 0 towards the background; 0 is the plain quota
+# colour, about a day old. Big steps among the recent spans, where the contrast matters most.
+AGE_TINTS = [0.62, 0.42, 0.2, 0, -0.14, -0.26, -0.36, -0.44, -0.5]
+OLDER_TINT = -0.55  # use older than every span, or of unknown age
 
 USE_COLOUR = sys.stdout.isatty() and "NO_COLOR" not in os.environ
 BLUE, AMBER, RED = "79b8ff", "e3b341", "f85149"
@@ -52,18 +55,21 @@ class Window:
     resets_at: datetime | None
     length: timedelta
     burn: list[float | None] | None = None  # points used over each of BURN_SPANS; weekly windows only
+    at_least: list[bool] | None = None  # per span: history starts inside it, so its points are a minimum
 
     def age_bands(self):
         """Points of the fill per age band, oldest first: (tint, points). Spans without history merge into older use."""
         used = min(self.used, 100)
+        if self.burn is None:  # no ages known (5-hour windows): the plain quota colour
+            return [(0.0, used)]
         cumulative, total = [], 0
         for points in self.burn or []:
             total = min(max(total, points if points is not None else total), used)
             cumulative.append(total)
-        bands = [(0.0, used - (cumulative[-1] if cumulative else 0))]
+        bands = [(OLDER_TINT, used - (cumulative[-1] if cumulative else 0))]
         for k in reversed(range(len(cumulative))):
             newer = cumulative[k - 1] if k else 0
-            bands.append((NEWEST_TINT * (1 - k / len(BURN_SPANS)), cumulative[k] - newer))
+            bands.append((AGE_TINTS[k], cumulative[k] - newer))
         return bands
 
 
@@ -112,10 +118,11 @@ def level_colour(used):
     return RED if used >= 90 else AMBER if used >= 75 else BLUE
 
 
-def lighter(hex_colour, amount=0.5):
-    """The same hue towards white: recent use is a tint of the quota colour, never a pace colour."""
-    channels = [int(hex_colour[i:i + 2], 16) for i in (0, 2, 4)]
-    return "".join(f"{round(c + (255 - c) * amount):02x}" for c in channels)
+def shade(hex_colour, tint):
+    """The same hue towards white (tint > 0) or the background (tint < 0): age is never a pace colour."""
+    target = "ffffff" if tint > 0 else BACKGROUND
+    return "".join(f"{round(c + (t - c) * abs(tint)):02x}"
+                   for c, t in ((int(hex_colour[i:i + 2], 16), int(target[i:i + 2], 16)) for i in (0, 2, 4)))
 
 
 def is_idle(window, now):
@@ -141,7 +148,7 @@ def bar(window, now):
     def half(h):  # colour of one half-cell, or None past the fill
         if h >= halves:
             return None
-        return next((lighter(colour, tint) for end, tint in ends if h < end), lighter(colour, ends[-1][1]))
+        return next((shade(colour, tint) for end, tint in ends if h < end), shade(colour, ends[-1][1]))
 
     cells = []
     for i in range(BAR_WIDTH):
@@ -365,30 +372,35 @@ def same_window(a, b, length):
 
 
 def burn(readings, now, length):
-    """Points used over each of BURN_SPANS, ending at the newest reading; None where history does not reach."""
+    """Points used over each of BURN_SPANS, ending at the newest reading, and whether each is only a minimum.
+    None where nothing is known."""
     if not readings or now.timestamp() - readings[-1].t > BURN_STALE_AFTER.total_seconds():
-        return None
+        return None, None
     latest = readings[-1]
     end = latest.t
     # A window starts from 0, so a span reaching back past its start covers all of it: exact, with no history.
     window_start = latest.resets_at - length.total_seconds() if latest.resets_at else None
-    result = []
+    result, at_least = [], []
     for span in BURN_SPANS:
         target = end - span.total_seconds()
         if window_start is not None and target <= window_start:
             result.append(latest.used)
+            at_least.append(False)
             continue
         tolerance = max(300, span.total_seconds() * 0.1)  # the app polls every 5 minutes
         start = min(range(len(readings)), key=lambda i: abs(readings[i].t - target))
-        if abs(readings[start].t - target) > tolerance:
-            result.append(None)  # no reading near the start: too little history, or the Mac was asleep
-            continue
+        partial = abs(readings[start].t - target) > tolerance
+        if partial:
+            # No reading near the start: history begins later, or the Mac slept. Usage never falls within a
+            # window, so counting from the first reading after the start gives a minimum.
+            start = next(i for i, r in enumerate(readings) if r.t >= target)
         # Usage only resets, never falls: across a reset the new window started from 0.
         # Whatever was used between the last reading before a reset and the reset itself is missed.
-        points = sum(b.used - a.used if same_window(a, b, length) else b.used
-                     for a, b in pairwise(readings[start:]))
-        result.append(max(points, 0))
-    return result
+        points = max(sum(b.used - a.used if same_window(a, b, length) else b.used
+                         for a, b in pairwise(readings[start:])), 0)
+        result.append(None if partial and points < 1 else points)  # a minimum under 1 says nothing
+        at_least.append(partial and points >= 1)
+    return result, at_least
 
 
 def add_burn(reports, readings, now):
@@ -398,7 +410,8 @@ def add_burn(reports, readings, now):
     for tool, report in reports.items():
         for row in report.rows:
             if row.weekly:
-                row.weekly.burn = burn(by_series.get(series_name(tool, row.key, "weekly"), []), now, WEEK)
+                row.weekly.burn, row.weekly.at_least = burn(
+                    by_series.get(series_name(tool, row.key, "weekly"), []), now, WEEK)
 
 
 def safely(fetch):
@@ -412,7 +425,8 @@ def window_json(window, now):
     if window is None:
         return None
     burn = None if window.burn is None else [
-        {"minutes": int(span.total_seconds() // 60), "points": points} for span, points in zip(BURN_SPANS, window.burn)]
+        {"minutes": int(span.total_seconds() // 60), "points": points, "at_least": at_least}
+        for span, points, at_least in zip(BURN_SPANS, window.burn, window.at_least)]
     return {"used": window.used, "resets_at": window.resets_at.timestamp() if window.resets_at else None,
             "length_seconds": window.length.total_seconds(), "idle": is_idle(window, now), "burn": burn}
 
@@ -452,8 +466,8 @@ def main():
                     + cell(row.five_hour, FIVE_HOUR_CELL_WIDTH, now) + COLUMN_GAP
                     + cell(row.weekly, WEEKLY_CELL_WIDTH, now))
             print(line.rstrip())
-    shades = "".join(paint("█", fg=lighter(BLUE, NEWEST_TINT * (1 - k / len(BURN_SPANS))))
-                     for k in reversed(range(0, len(BURN_SPANS) + 1, 3)))
+    shades = "".join(paint("█", fg=shade(BLUE, tint)) for tint in (OLDER_TINT, AGE_TINTS[5], AGE_TINTS[3],
+                                                                    AGE_TINTS[1], AGE_TINTS[0]))
     print(" " * LABEL_WIDTH + " " * (FIVE_HOUR_CELL_WIDTH + len(COLUMN_GAP))
           + paint("weekly: older ", fg=MUTED) + shades + paint(" used more recently", fg=MUTED))
 
