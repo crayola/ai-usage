@@ -26,3 +26,7 @@ Login or quit. It refreshes every 5 minutes, on wake, and on opening if the data
 
 The build bundles a copy of `bin/ai-usage` and records the Python 3.10+ on PATH; reinstall after changing
 either. The app runs codex and agy from `/opt/homebrew/bin`.
+
+<img width="426" height="792" alt="image" src="https://github.com/user-attachments/assets/7debbb6b-673e-418e-a268-6fd54bdf06df" />
+
+Shamelessly vibe coded in December 2026 because why not.
