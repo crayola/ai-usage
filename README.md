@@ -21,6 +21,9 @@ Sources: Claude's OAuth usage endpoint with Claude Code's Keychain token (cached
 because it rate-limits quickly), `account/rateLimits/read` on a short-lived `codex app-server`, and
 `agy usage`.
 
+<img width="646" height="171" alt="image" src="https://github.com/user-attachments/assets/e97f1912-daf8-40f3-9d7f-625dd3b3def1" />
+
+
 ## Menu-bar app
 
 ```sh
@@ -35,5 +38,6 @@ The build bundles a copy of `bin/ai-usage` and records the Python 3.10+ on PATH;
 either. The app runs codex and agy from `/opt/homebrew/bin`.
 
 <img width="398" height="635" alt="image" src="https://github.com/user-attachments/assets/98bef02e-a05a-4c2a-85bc-b9c8ec3aa944" />
+
 
 Shamelessly vibe coded in December 2026 because why not.
